@@ -25,6 +25,11 @@ else
   red=''; green=''; yellow=''; plain=''
 fi
 
+# Числовой формат всегда с точкой: в локали с запятой (ru_RU, de_DE) printf '%.1f' отвергает
+# время как «invalid number», а сортировка чисел идёт по правилам локали
+LC_ALL=C
+export LC_ALL
+
 # Домены веб-версии и приложения. hosts и ip host не умеют маски, поэтому имена перечислены явно;
 # приложение на телефоне обращается и к другим именам (*.fna.fbcdn.net и подобным), заранее
 # неизвестным, поэтому надёжнее всего перекрывается веб-версия и основные API.
@@ -161,16 +166,92 @@ is_ig_domain() {
 
 has_keenetic() { command -v ndmc >/dev/null 2>&1; }
 
-# Запускает функцию $1 для каждой непустой строки stdin, не более $PARALLEL процессов сразу
+# ---------- Индикатор прогресса ----------
+# Одна строка в терминале: «⠋ что делаю 17/39 (0:12)». Перерисовывается на месте, при завершении
+# стирается. Показывается, только если stdout — терминал: в лог и пайп попадает чистый вывод.
+#
+# Каждая стадия получает свой каталог отметок $WORK/ticks-N: рабочие процессы оставляют в нём
+# по файлу на выполненный элемент (создание файла атомарно, параллельные проверки не мешают друг
+# другу). Индикатор и ожидание считают эти файлы. Старые каталоги не удаляются до конца работы:
+# рабочие процессы предыдущей стадии могут ставить отметки ещё какое-то время.
+#
+# Спиннер останавливается сам, по исчезновению флага «работай». Ни kill, ни wait по фоновым
+# заданиям здесь нет: в настоящем терминале bash печатает для них «wait_for: No record of process».
+
+PROGRESS_PID=""
+PROGRESS_DIR=""
+PROGRESS_TOTAL=0
+PROGRESS_SEQ=0
+
+# Число отметок в каталоге текущей стадии
+progress_count() {
+  ls "$PROGRESS_DIR" 2>/dev/null | grep -v -c '^\.run$'
+}
+
+# Готовит новую стадию: свой каталог отметок. Вызывать до старта рабочих процессов.
+# $1 — что делаю, $2 — сколько всего
+progress_start() {
+  PROGRESS_SEQ=$((PROGRESS_SEQ + 1))
+  PROGRESS_DIR="$WORK/ticks-$PROGRESS_SEQ"
+  rm -rf "$PROGRESS_DIR"; mkdir -p "$PROGRESS_DIR"
+  PROGRESS_TOTAL=$2
+  progress_resume "$1"
+}
+
+# Запускает перерисовку без очистки отметок: после паузы на печать строки или вопрос.
+progress_resume() {
+  [ -t 1 ] || return 0
+  PROGRESS_LABEL=$1
+  : > "$PROGRESS_DIR/.run"
+  (
+    trap - EXIT   # дочерний процесс не должен выполнять обработчик выхода главного
+    frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦⠧⠇ ⠏)   # массив: смещение по символам, не по байтам
+    t0=$SECONDS; n=0
+    while [ -e "$PROGRESS_DIR/.run" ]; do
+      t=$((SECONDS - t0))
+      printf '\r\033[K%s %s %s/%s (%d:%02d)' "${frames[n % ${#frames[@]}]}" "$PROGRESS_LABEL" "$(progress_count)" "$PROGRESS_TOTAL" $((t / 60)) $((t % 60))
+      n=$((n + 1))
+      sleep 0.2
+    done
+  ) &
+  PROGRESS_PID=$!
+}
+
+# Останавливает индикатор и стирает строку. Вызывается перед любым выводом, вопросом и при выходе.
+progress_stop() {
+  [ -n "$PROGRESS_PID" ] || return 0
+  rm -f "$PROGRESS_DIR/.run"
+  PROGRESS_PID=""
+  [ -t 1 ] && printf '\r\033[K'
+  return 0
+}
+
+# Отмечает один выполненный элемент текущей стадии
+progress_tick() {
+  : > "$PROGRESS_DIR/$1.$$"
+}
+
+# Запускает функцию $1 для каждой непустой строки stdin, не более $PARALLEL процессов сразу.
+# Готовность узнаю по отметкам (рабочая функция ставит отметку через progress_tick), а не через
+# wait. Функция ждёт, пока не будут отмечены все запущенные элементы; предел — время без единой
+# новой отметки, с запасом больше таймаутов curl.
 run_parallel() {
-  local fn=$1 item i=0
+  local fn=$1 item started=0 base done_n idle=0
+  base=$(progress_count)
   while read -r item; do
     [ -n "$item" ] || continue
+    while [ $((started - ($(progress_count) - base))) -ge "$PARALLEL" ]; do
+      sleep 0.2
+    done
     "$fn" "$item" &
-    i=$((i + 1))
-    [ $((i % PARALLEL)) -eq 0 ] && wait
+    started=$((started + 1))
   done
-  wait
+  while [ "$(($(progress_count) - base))" -lt "$started" ]; do
+    idle=$((idle + 1))
+    [ "$idle" -gt $((MAXT * 10 + CT * 10 + 100)) ] && break   # 0.2 с на шаг: тишина дольше таймаутов
+    sleep 0.2
+  done
+  return 0
 }
 
 # ---------- DNS поверх HTTPS (RFC 8484, бинарный wireformat) ----------
@@ -308,11 +389,13 @@ result_ok() {  # $1=домен $2=код_curl $3=http-код
 
 sni_probe() {  # $1=ip → в $RESULT_FILE «ip код_curl http-код время_TCP полное_время»
   echo "$1 $(check_ip "$MAIN_DOMAIN" "$1")" >> "$RESULT_FILE"
+  progress_tick "$1"
 }
 
 # $1 — номер резолвера. Сначала один запрос по основному домену: не ответил — резолвер недоступен,
 # остальные вопросы не задаются. Остальные домены идут пачкой по одному соединению.
-# Результат: в $DOH_FILE строки «номер домен ip», в $DOH_STAT — «номер ok|silent адрес_для_основного»
+# Результат: в $DOH_FILE строки «номер домен ip», в $DOH_STAT —
+# «номер ok|silent число_адресов_основного первый_адрес»
 doh_job() {
   local i=$1 url name srv d n=0 rc ip
   srv="${DOH_SERVERS[i]}"; url="${srv%|*}"; name="${srv#*|}"
@@ -321,10 +404,15 @@ doh_job() {
        -o "$WORK/dns_${i}_0" "$url?dns=$(domain_to_b64url "$MAIN_DOMAIN")" 2>/dev/null; rc=$?
   parse_response "$WORK/dns_${i}_0"
   if [ -z "$P_RCODE" ]; then
-    echo "$i silent -" >> "$DOH_STAT"
+    echo "$i silent 0 -" >> "$DOH_STAT"
+    : > "$WORK/doh_done_$i"; progress_tick "doh$i"
+    : > "$WORK/doh_bulk_$i"   # второго запроса не будет: отметка о завершении нужна сразу
     return
   fi
-  echo "$i ok ${P_IPS%% *}" >> "$DOH_STAT"
+  echo "$i ok $(for ip in $P_IPS; do echo "$ip"; done | sort -u | wc -l | tr -d ' ') ${P_IPS%% *}" >> "$DOH_STAT"
+  # строку сводки можно печатать уже сейчас: ответ по основному домену получен. Остальные имена
+  # резолвер доносит вторым запросом, на сводку они не влияют
+  : > "$WORK/doh_done_$i"; progress_tick "doh$i"
   for ip in $P_IPS; do
     is_usable_ip "$ip" && echo "$i $MAIN_DOMAIN $ip" >> "$DOH_FILE"
   done
@@ -333,7 +421,9 @@ doh_job() {
     n=$((n + 1))
     args+=(-o "$WORK/dns_${i}_$n" "$url?dns=$(domain_to_b64url "$d")")
   done
-  curl -s --connect-timeout "$CT" -m "$MAXT" -H "accept: application/dns-message" "${args[@]}" 2>/dev/null
+  # Все имена спрашиваются параллельно: пачка занимает время самого медленного запроса, а не сумму.
+  # Последовательно 18 запросов к подтормаживающему резолверу шли больше минуты.
+  curl -s -Z --parallel-max 18 --connect-timeout "$CT" -m "$MAXT" -H "accept: application/dns-message" "${args[@]}" 2>/dev/null
   n=0
   for d in "${INSTAGRAM_DOMAINS[@]}"; do
     [ "$d" = "$MAIN_DOMAIN" ] && continue
@@ -343,6 +433,30 @@ doh_job() {
       is_usable_ip "$ip" && echo "$i $d $ip" >> "$DOH_FILE"
     done
   done
+  : > "$WORK/doh_bulk_$i"   # все имена спрослены
+}
+
+# Строка сводки для резолвера $1 — по данным из $DOH_STAT и $DOH_FILE
+doh_summary_line() {
+  local i=$1 name state n first
+  name="${DOH_SERVERS[i]#*|}"
+  read -r _ state n first _ < <(awk -v i="$i" '$1 == i' "$DOH_STAT")
+  case $state in
+    ok)
+      if [ "${n:-0}" -eq 0 ]; then
+        printf '  [%d] %-10s    нет A-записей
+' "$((i + 1))" "$name"
+      else
+        printf '  [%d] %-10s %3d адресов   %s → %s
+' "$((i + 1))" "$name" "$n" "$MAIN_DOMAIN" "$first"
+      fi ;;
+    silent)
+      printf '  [%d] %-10s    не ответил
+' "$((i + 1))" "$name" ;;
+    *)
+      printf '  [%d] %-10s    не ответил
+' "$((i + 1))" "$name" ;;
+  esac
 }
 
 # Адреса домена из ответов выбранных резолверов, в порядке списка резолверов
@@ -535,15 +649,17 @@ mt_resync() {
     return 0
   fi
   : > "$MAWG_FLAG"
-  printf '  жду, пока mawg пересоберёт таблицу MagiTrickle'
+  progress_start "жду, пока mawg пересоберёт таблицу MagiTrickle" "$MT_WAIT"
   while [ "$waited" -lt "$MT_WAIT" ]; do
     if mt_state; then
-      echo
+      progress_stop
       echo -e "${green}Таблица MagiTrickle обновлена: устройства получают новые адреса (кэш DNS на самих устройствах живёт до 5 минут).${plain}"
       return 0
     fi
-    sleep 3; waited=$((waited + 3)); printf '.'
+    sleep 3; waited=$((waited + 3))
+    for _ in 1 2 3; do progress_tick "$waited.$_"; done
   done
+  progress_stop
   echo
   echo -e "${yellow}Таблица MagiTrickle за $MT_WAIT с не обновилась. mawg пересоберёт её сам в течение 5 минут; сразу — кнопка «Синхронизировать MT» в «Локальных записях» mawg (нужен mawg v0.9.5 или новее).${plain}"
   echo "  сейчас в таблице:"
@@ -608,32 +724,38 @@ show_status() {
 
 # ---------- Применение ----------
 
-# Опрашивает все DoH-резолверы, печатывает сводку и заполняет $DOH_SELECT — номера резолверов,
-# чьи ответы использовать
+# Опрашивает все DoH-резолверы, печатает сводку и заполняет $DOH_SELECT — номера резолверов,
+# чьи ответы использовать. Строки печатаются по мере готовности резолверов, строго в порядке
+# списка, чтобы параллельные ответы не смешивались; пока кто-то не ответил, виден счётчик.
 collect_doh() {
-  local i name answer idx raw n
+  local i name answer idx raw n printed=0
   local -a numbers=()
+  doh_pids=()
   : > "$DOH_FILE"; : > "$DOH_STAT"
+  rm -f "$WORK"/doh_done_* "$WORK"/doh_bulk_*
+  # индикатор (и каталог отметок) запускается до рабочих процессов: иначе резолверы,
+  # ответившие мгновенно, ставят отметку в ещё не существующий каталог
+  progress_start "спрашиваю DoH-резолверы" "${#DOH_SERVERS[@]}"
   for i in "${!DOH_SERVERS[@]}"; do
     doh_job "$i" &
+    doh_pids+=("$!")
   done
-  wait
-
-  for i in "${!DOH_SERVERS[@]}"; do
-    name="${DOH_SERVERS[i]#*|}"
-    answer=$(awk -v i="$i" '$1 == i' "$DOH_STAT")
-    case $answer in
-      "$i silent "*|'')
-        printf '  [%d] %-10s    не ответил\n' "$((i + 1))" "$name" ;;
-      *)
-        n=$(awk -v i="$i" '$1 == i { print $3 }' "$DOH_FILE" | uniq_lines | wc -l | tr -d ' ')
-        if [ "$n" -eq 0 ]; then
-          printf '  [%d] %-10s    нет A-записей\n' "$((i + 1))" "$name"
-        else
-          printf '  [%d] %-10s %3d адресов   %s → %s\n' "$((i + 1))" "$name" "$n" "$MAIN_DOMAIN" "${answer#* ok }"
-        fi ;;
-    esac
+  printed=0
+  while [ "$printed" -lt "${#DOH_SERVERS[@]}" ]; do
+    # печатаю подряд готовые строки с начала списка; на первом ещё не готовом останавливаюсь,
+    # чтобы параллельные ответы не опережали друг друга
+    while [ "$printed" -lt "${#DOH_SERVERS[@]}" ] && [ -e "$WORK/doh_done_$printed" ]; do
+      progress_stop
+      doh_summary_line "$printed"
+      printed=$((printed + 1))
+      [ "$printed" -lt "${#DOH_SERVERS[@]}" ] && progress_resume "спрашиваю DoH-резолверы"
+    done
+    [ "$printed" -ge "${#DOH_SERVERS[@]}" ] && break
+    sleep 1
   done
+  progress_stop
+  # рабочие процессы резолверов здесь не ждутся: ответы по основному домену к этому моменту
+  # получены и напечатаны, а вторые запросы (остальные имена) нужны только для подбора адресов
 
   # по умолчанию используются все резолверы; ограничить можно флагом -d
   # в $DOH_SELECT номера с нуля — как в $DOH_FILE
@@ -685,6 +807,28 @@ heal() {
     echo "  пропуск (−o): работаю по запасному списку (${#FALLBACK_IPS[@]} адресов)"
   fi
 
+  # дожидаюсь вторых запросов резолверов (остальные имена): их ответы нужны для пула и подбора.
+  # Жду не процессы, а файлы-отметки doh_bulk_N: рабочий процесс создаёт такой файл своим
+  # последним действием. wait по уже завершённому заданию в настоящем терминале печатает
+  # «wait_for: No record of process». Предел времени — с запасом больше таймаута curl.
+  if [ "$OFFLINE" -eq 0 ] && [ "${#doh_pids[@]}" -gt 0 ]; then
+    progress_start "дожидаюсь ответов DoH-резолверов" "${#doh_pids[@]}"
+    waited=0
+    while [ "$waited" -lt $((MAXT * 4 + 10)) ]; do
+      left=0
+      for i in "${!DOH_SERVERS[@]}"; do
+        if [ -e "$WORK/doh_bulk_$i" ]; then
+          [ -e "$PROGRESS_DIR/b$i" ] || progress_tick "b$i"
+        else
+          left=$((left + 1))
+        fi
+      done
+      [ "$left" -eq 0 ] && break
+      sleep 1; waited=$((waited + 1))
+    done
+    progress_stop
+  fi
+
   # пул проверки — ответы только выбранных резолверов плюс запасной список
   awk 'NR == FNR { sel[$1] = 1; next } $1 in sel { print $3 }' "$DOH_SELECT" "$DOH_FILE" | uniq_lines > "$POOL_FILE"
   printf '%s\n' "${FALLBACK_IPS[@]}" >> "$POOL_FILE"
@@ -692,12 +836,19 @@ heal() {
 
   echo -e "${green}Шаг 2 из 3. Проверяю $(count_lines "$POOL_FILE") адресов настоящим запросом к $MAIN_DOMAIN...${plain}"
   : > "$RESULT_FILE"
+  progress_start "проверяю адреса" "$(count_lines "$POOL_FILE")"
   run_parallel sni_probe < "$POOL_FILE"
+  progress_stop
   # Адреса, установившие TCP, но не успевшие по времени, повторяю по одному: при параллельных
   # проверках на слабом роутере ответ может не успеть. Адрес без ответа на SYN — мёртвый, его не трогаю.
   if [ "$PARALLEL" -gt 1 ]; then
     awk '$2 == 28 && $4 + 0 > 0 { print $1 }' "$RESULT_FILE" > "$RETRY_FILE"
-    n=$PARALLEL; PARALLEL=1; run_parallel sni_probe < "$RETRY_FILE"; PARALLEL=$n
+    if [ -s "$RETRY_FILE" ]; then
+      echo -e "${yellow}  $(count_lines "$RETRY_FILE") адресов не успели ответить при параллельной проверке, перепроверяю по одному...${plain}"
+      progress_start "перепроверяю" "$(count_lines "$RETRY_FILE")"
+      n=$PARALLEL; PARALLEL=1; run_parallel sni_probe < "$RETRY_FILE"; PARALLEL=$n
+      progress_stop
+    fi
   fi
   # остаётся последний результат по каждому адресу
   awk '{ r[$1] = $0 } END { for (i in r) print r[i] }' "$RESULT_FILE" > "$LAST_FILE"
@@ -730,6 +881,7 @@ heal() {
       printf '  [%d] %-16s %4.1f с%s\n' "$i" "$ip" "$tt" "$src"
     done < <(awk '$2 == 0 && $3 ~ /^[23][0-9][0-9]$/ { print $1, $5 }' "$LAST_FILE" | sort -k2,2n)
     while :; do
+      progress_stop
       read -p "Какой взять для основного сайта? (Enter = самый быстрый): " answer
       [ -z "$answer" ] && break
       case $answer in *[!0-9]*) echo -e "${yellow}Введите номер от 1 до $i${plain}"; continue ;; esac
@@ -740,17 +892,22 @@ heal() {
     printf '  для основного сайта взят самый быстрый: %s (%.1f с)\n' "$MAIN_IP" "$(awk -v ip="$MAIN_IP" '$1 == ip { print $5 }' "$LAST_FILE")"
   fi
 
-  echo -e "${green}Шаг 3 из 3. Подбираю адрес для каждого домена...${plain}"
+  progress_start "подбираю адреса для доменов" "${#INSTAGRAM_DOMAINS[@]}"
   : > "$MAP_FILE"
+  : > "$STEP3_LOG"
   for domain in "${INSTAGRAM_DOMAINS[@]}"; do
     ip=$(pick_ip "$domain")
+    progress_tick "$domain"
     if [ -n "$ip" ]; then
       echo "$ip $domain" >> "$MAP_FILE"
-      echo -e "  ${green}+${plain} $domain → $ip"
+      echo -e "  ${green}+${plain} $domain → $ip" >> "$STEP3_LOG"
     else
-      echo -e "  ${red}-${plain} $domain: рабочий адрес не найден"
+      echo -e "  ${red}-${plain} $domain: рабочий адрес не найден" >> "$STEP3_LOG"
     fi
   done
+  progress_stop
+  echo -e "${green}Шаг 3 из 3. Адрес для каждого домена:${plain}"
+  cat "$STEP3_LOG"
 
   KEY_COVERED=1
   for domain in $MAIN_DOMAINS; do
@@ -842,11 +999,20 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 WORK=$(mktemp -d /tmp/insta_healer.XXXXXX) || { echo -e "${red}Не удалось создать рабочий каталог в /tmp${plain}"; exit 1; }
-trap 'rm -rf "$WORK"' EXIT
+# Обработчик выхода действует только в главном процессе: в подоболочках $$ и BASHPID различаются,
+# а наследованный обработчик в дочернем процессе удалил бы рабочий каталог под работающим скриптом
+cleanup() {
+  [ "$BASHPID" = "$$" ] || return 0
+  progress_stop
+  rm -rf "$WORK"
+}
+PROGRESS_DIR="$WORK/progress"
+trap cleanup EXIT
 INSECURE=""
 DOH_FILE="$WORK/doh"; DOH_STAT="$WORK/doh_stat"; DOH_SELECT="$WORK/doh_select"; POOL_FILE="$WORK/pool"
 RESULT_FILE="$WORK/result"; RETRY_FILE="$WORK/retry"; LAST_FILE="$WORK/last"
 FULL_FILE="$WORK/full"; EDGE_FILE="$WORK/edge"; MAP_FILE="$WORK/map"; ALIVE_FILE="$WORK/alive"
+STEP3_LOG="$WORK/step3"
 detect_dumper
 if [ -z "$DUMPER" ] && [ "$MODE" = apply ] && [ "$OFFLINE" -eq 0 ]; then
   echo -e "${red}Ошибка: не найден ни hexdump, ни od (даже busybox).${plain}"
